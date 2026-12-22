@@ -58,6 +58,7 @@ The last published release is `2.5.1`. Breaking changes since `2.5.1` are marked
 
 ### Fixed
 
+- **Anthropic Messages and Bedrock Converse:** deferred releasing a completed `tool-call` event from `content_block_stop` / `contentBlockStop` until the next non-`fallback` block starts or a safe terminal stop reason (`stop` / `tool-calls`) arrives, so replies cut off by `refusal`, `content_filtered`, `guardrail_intervened`, `max_tokens`, `model_context_window_exceeded`, or `schema_enforcement_failed` drop the trailing tool call instead of dispatching it.
 - **Anthropic Messages:** `stop_reason: "schema_enforcement_failed"` now maps to `"error"` and fails the stream with a retryable `AIError.Provider` (`incomplete-stream`, code `schema_enforcement_failed`) instead of completing with `"unknown"`.
 - **OpenAI Chat:** models that need an assistant turn after a tool (Mistral's templates) get the `Done.` bridge before a system update sent as a user message, and consecutive user messages merge into one, as strict templates reject both. A parallel call that reuses another's stream `index` with a new `id` (Ollama) stays a separate call instead of joining the first one's arguments.
 - **OpenRouter:** replay `reasoning` and `reasoning_details` after tool calls even when the model declares `reasoning_content`.

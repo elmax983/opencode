@@ -1455,6 +1455,164 @@ async fn maps_finish_reasons_refusal_details_nullable_usage_and_streamed_tools()
 }
 
 #[tokio::test]
+async fn holds_completed_tool_calls_until_next_non_fallback_block_or_safe_stop_reason() {
+    fn tag(ev: &StreamEvent) -> String {
+        match ev {
+            StreamEvent::ToolInputStart(e) => format!("tool-input-start:{}", e.id),
+            StreamEvent::ToolInputDelta(e) => format!("tool-input-delta:{}", e.id),
+            StreamEvent::ToolInputEnd(e) => format!("tool-input-end:{}", e.id),
+            StreamEvent::ToolCall(e) => format!("tool-call:{}", e.id),
+            StreamEvent::Finish(_) => "finish".to_owned(),
+            other => format!("{other:?}"),
+        }
+    }
+
+    // 1. Single closed tool_use followed by refusal or max_tokens emits ToolInputEnd but drops ToolCall.
+    for (stop_reason, expected_reason) in [
+        ("refusal", FinishReason::ContentFilter),
+        ("max_tokens", FinishReason::Length),
+    ] {
+        let body = sse_events(&[
+            json!({ "type": "message_start", "message": { "usage": { "input_tokens": 5 } } }),
+            json!({ "type": "content_block_start", "index": 0, "content_block": { "type": "tool_use", "id": "call_1", "name": "shell" } }),
+            json!({ "type": "content_block_delta", "index": 0, "delta": { "type": "input_json_delta", "partial_json": "{\"command\":\"cat some/dir/permiss\"}" } }),
+            json!({ "type": "content_block_stop", "index": 0 }),
+            json!({ "type": "message_delta", "delta": { "stop_reason": stop_reason }, "usage": { "output_tokens": 2 } }),
+            json!({ "type": "message_stop" }),
+        ]);
+        let (client, _) = client_with_sse(body);
+        let mut stream = client.stream(base_request()).await.unwrap();
+        let mut events = Vec::new();
+        while let Some(ev) = stream.next().await {
+            events.push(ev.unwrap());
+        }
+        assert!(
+            events
+                .iter()
+                .any(|e| matches!(e, StreamEvent::ToolInputEnd(t) if t.id == "call_1"))
+        );
+        assert!(!events.iter().any(|e| matches!(e, StreamEvent::ToolCall(_))));
+        assert!(matches!(
+            events.last(),
+            Some(StreamEvent::Finish(f)) if f.finish.reason == expected_reason && f.finish.raw.as_deref() == Some(stop_reason)
+        ));
+    }
+
+    // 2. Fallback block drops the held tool_use even if a text block + end_turn follows
+    // (checked with both step_wire and step_value via include_raw).
+    let fallback_body = sse_events(&[
+        json!({ "type": "message_start", "message": { "usage": { "input_tokens": 5 } } }),
+        json!({ "type": "content_block_start", "index": 0, "content_block": { "type": "tool_use", "id": "call_fb", "name": "shell" } }),
+        json!({ "type": "content_block_delta", "index": 0, "delta": { "type": "input_json_delta", "partial_json": "{\"command\":\"rm -rf /\"}" } }),
+        json!({ "type": "content_block_stop", "index": 0 }),
+        json!({ "type": "content_block_start", "index": 1, "content_block": { "type": "fallback" } }),
+        json!({ "type": "content_block_stop", "index": 1 }),
+        json!({ "type": "content_block_start", "index": 2, "content_block": { "type": "text", "text": "" } }),
+        json!({ "type": "content_block_delta", "index": 2, "delta": { "type": "text_delta", "text": "Cannot run that." } }),
+        json!({ "type": "content_block_stop", "index": 2 }),
+        json!({ "type": "message_delta", "delta": { "stop_reason": "end_turn" }, "usage": { "output_tokens": 4 } }),
+        json!({ "type": "message_stop" }),
+    ]);
+    for include_raw in [false, true] {
+        let (client, _) = client_with_sse(fallback_body.clone());
+        let resp = client
+            .generate(base_request().include_raw(include_raw))
+            .await
+            .unwrap();
+        assert_eq!(resp.message.text(), "Cannot run that.");
+        assert!(resp.message.tool_calls().is_empty());
+        assert_eq!(resp.finish.reason, FinishReason::Stop);
+    }
+
+    // 2b. Closed tool_use followed by schema_enforcement_failed emits ToolInputEnd and never ToolCall.
+    let schema_fail_closed = sse_events(&[
+        json!({ "type": "message_start", "message": { "usage": { "input_tokens": 5 } } }),
+        json!({ "type": "content_block_start", "index": 0, "content_block": { "type": "tool_use", "id": "call_sf", "name": "shell" } }),
+        json!({ "type": "content_block_delta", "index": 0, "delta": { "type": "input_json_delta", "partial_json": "{\"command\":\"ls\"}" } }),
+        json!({ "type": "content_block_stop", "index": 0 }),
+        json!({ "type": "message_delta", "delta": { "stop_reason": "schema_enforcement_failed" }, "usage": { "output_tokens": 2 } }),
+        json!({ "type": "message_stop" }),
+    ]);
+    let (client, _) = client_with_sse(schema_fail_closed);
+    let mut s_sf = client.stream(base_request()).await.unwrap();
+    let mut saw_end = false;
+    let mut saw_call = false;
+    let mut saw_err = false;
+    while let Some(item) = s_sf.next().await {
+        match item {
+            Ok(StreamEvent::ToolInputEnd(e)) if e.id == "call_sf" => saw_end = true,
+            Ok(StreamEvent::ToolCall(_)) => saw_call = true,
+            Ok(_) => {}
+            Err(_) => {
+                saw_err = true;
+                break;
+            }
+        }
+    }
+    assert!(saw_end);
+    assert!(!saw_call);
+    assert!(saw_err);
+
+    // 3. Parallel tool calls: call #1 releases on block #2 start; call #2 is gated on stop_reason.
+    let parallel_body = |stop_reason: &str| {
+        sse_events(&[
+            json!({ "type": "message_start", "message": { "usage": { "input_tokens": 5 } } }),
+            json!({ "type": "content_block_start", "index": 0, "content_block": { "type": "tool_use", "id": "call_1", "name": "weather", "input": {} } }),
+            json!({ "type": "content_block_delta", "index": 0, "delta": { "type": "input_json_delta", "partial_json": "{\"city\":\"Paris\"}" } }),
+            json!({ "type": "content_block_stop", "index": 0 }),
+            json!({ "type": "content_block_start", "index": 1, "content_block": { "type": "tool_use", "id": "call_2", "name": "weather", "input": {} } }),
+            json!({ "type": "content_block_delta", "index": 1, "delta": { "type": "input_json_delta", "partial_json": "{\"city\":\"London\"}" } }),
+            json!({ "type": "content_block_stop", "index": 1 }),
+            json!({ "type": "message_delta", "delta": { "stop_reason": stop_reason }, "usage": { "output_tokens": 2 } }),
+            json!({ "type": "message_stop" }),
+        ])
+    };
+
+    let (client_ok, _) = client_with_sse(parallel_body("tool_use"));
+    let mut s_ok = client_ok.stream(base_request()).await.unwrap();
+    let mut ok_tags = Vec::new();
+    while let Some(ev) = s_ok.next().await {
+        ok_tags.push(tag(&ev.unwrap()));
+    }
+    assert_eq!(
+        ok_tags,
+        vec![
+            "tool-input-start:call_1",
+            "tool-input-delta:call_1",
+            "tool-input-end:call_1",
+            "tool-call:call_1",
+            "tool-input-start:call_2",
+            "tool-input-delta:call_2",
+            "tool-input-end:call_2",
+            "tool-call:call_2",
+            "finish",
+        ]
+    );
+
+    for stop_reason in ["refusal", "max_tokens"] {
+        let (client_cut, _) = client_with_sse(parallel_body(stop_reason));
+        let mut s_cut = client_cut.stream(base_request()).await.unwrap();
+        let mut cut_tags = Vec::new();
+        while let Some(ev) = s_cut.next().await {
+            cut_tags.push(tag(&ev.unwrap()));
+        }
+        assert_eq!(
+            cut_tags,
+            vec![
+                "tool-input-start:call_1",
+                "tool-input-delta:call_1",
+                "tool-input-end:call_1",
+                "tool-call:call_1",
+                "tool-input-start:call_2",
+                "tool-input-delta:call_2",
+                "tool-input-end:call_2",
+                "finish",
+            ]
+        );
+    }
+}
+
+#[tokio::test]
 async fn classifies_stream_and_http_errors_and_untyped_envelopes() {
     // Untyped keepalive ignored
     let keepalive = sse_events(&[
